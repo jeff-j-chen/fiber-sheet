@@ -5,3 +5,5 @@ _*_ext*.json
 _*_ext*.path.npy
 *.zarr/
 checkpoint*.pth
+*.pt
+tools/atlas_grow/vendor/

@@ -441,6 +441,7 @@ The `extend_bridge.py` here is the bridging/hopping variant of `extend_fiber.py`
 | `fiber_ribbon.py` | Per-fibre "ribbon": CT at depths −15 … +15 vx along the fibre |
 | `fiber_hcheck.py` | Each horizontal's signed offset from the reference sheet per x bin |
 | `afv_core.py` | CT access, prediction store, on-demand tile prediction (used by the others) |
+| `atlas_grow/` | Multi-wrap sheet growth from raw CT using `AtlasSurfaceModel` (`setup_atlas_deps.py`, `grow_single_wrap.py`, `polish_wrap.py`, `propagate_wraps.py`, `assemble_multiwrap.py` — see [tools/atlas_grow/README.md](tools/atlas_grow/README.md)) |
 
 Every script prints its options with `-h`.
 

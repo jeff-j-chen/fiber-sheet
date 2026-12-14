@@ -1,0 +1,154 @@
+# `atlas_grow`: Multi-Wrap Sheet Growth with `AtlasSurfaceModel`
+
+Portable 4-stage pipeline for growing clean, switch-free, multi-wrap VC3D (`tifxyz`) surfaces directly from raw CT volumes using the Vesuvius Challenge **`AtlasSurfaceModel`** winding-surface model (`atlas_surface/patch_grow.py` + multi-sheet `decode_windings()`).
+
+```
+ Seed point (or existing tifxyz)
+       │
+       ▼  1. grow_single_wrap.py      (native grow_surface_from_seed @ 5.0 vx + CT fiber seed align)
+ 5-vx master wrap (.npz)
+       │
+       ▼  2. polish_wrap.py           (optional: Z-clip, native decode_windings hole patch, on-surface un-slant)
+ Clean 5-vx master wrap (.npz)
+       │
+       ▼  3. propagate_wraps.py       (batched multi-sheet decode_windings with _CrossSheetAttnBlock)
+ Concentric sibling wraps (k = -2, -1, 0, +1)
+       │
+       ▼  4. assemble_multiwrap.py    (individual 360° wrap tifxyz + unified multi-wrap VC3D tifxyz + audit)
+ VC3D tifxyz sheets
+```
+
+---
+
+## 1. Setup
+
+### Python packages
+
+Install the repository dependencies (with a CUDA PyTorch wheel matching your GPU):
+
+```bash
+pip install --index-url https://download.pytorch.org/whl/cu128 torch
+pip install -r requirements.txt
+```
+
+### External winding-surface model repositories
+
+`AtlasSurfaceModel` relies on two upstream Vesuvius Challenge repositories:
+1. **`ScrollPrize/villa`** (`vesuvius/src/vesuvius/neural_tracing/winding_models/atlas_surface/`)
+2. **`Qualzz/atlas-mini-h`** (`villa/dinovol` backbone)
+
+Run the included setup helper to clone both into `tools/atlas_grow/vendor/` (git-ignored) and verify your Python/CUDA environment:
+
+```bash
+python tools/atlas_grow/setup_atlas_deps.py
+```
+
+If you already have local checkouts of these repositories, you can skip cloning and point to them via environment variables (or `--vesuvius-src` / `--dinovol-src` CLI flags):
+
+```bash
+export ATLAS_VESUVIUS_SRC="/path/to/villa/vesuvius/src"
+export ATLAS_DINOVOL_SRC="/path/to/atlas-mini-h/villa/dinovol"
+```
+
+### Model weights
+
+This repository does not redistribute model weights. Obtain an `AtlasSurfaceModel` joint checkpoint (such as `atlas_joint_192_v4_step9000.pt`) and either pass `--checkpoint /path/to/ckpt.pt` or set:
+
+```bash
+export ATLAS_CHECKPOINT="/path/to/atlas_joint_192_v4_step9000.pt"
+```
+
+Verify everything is wired up:
+
+```bash
+python tools/atlas_grow/setup_atlas_deps.py --skip-clone
+```
+
+---
+
+## 2. End-to-End Usage
+
+All scripts accept standard **Zarr** volumes (local or remote HTTP/S3 URLs, auto-selecting level `0` on OME-Zarr groups) as well as raw uncompressed `128³` uint8 chunk directories.
+
+> **Laptop / external USB drive tip:** Pass `--ct-cache /tmp/ct_cache --io-sleep 0.06 --rest 0.65 --max-temp 74` to cache chunks on local NVMe and cap GPU temperatures. On a cooled desktop/server with local NVMe Zarr, omit those flags for full speed.
+
+### Step 1 — Grow a clean single master wrap (`grow_single_wrap.py`)
+
+Seed directly from a clean interior point on an existing VC3D `tifxyz` sheet (read-only — never modifies the input sheet):
+
+```bash
+python tools/atlas_grow/grow_single_wrap.py \
+  --ct /path/to/ct_l0.zarr \
+  --from-tifxyz /path/to/patches/existing_sheet \
+  --seed-rc 105 260 \
+  --out-tifxyz /path/to/patches/master_front \
+  --save-npz work/master_front_5vx.npz \
+  --preview work/master_front_preview.png \
+  --stride 18 --rr 50 --rc 24 --max-tiles 3500
+```
+
+You can also seed by nearest world coordinate (`--near-xyz X Y Z` with `--from-tifxyz`) or explicit vectors (`--seed-xyz X Y Z --seed-tu-zyx ... --seed-tv-zyx ...`).
+
+If a flattened scroll has sharp physical cracks or ~150° oval corner creases where a single seed stops cleanly (e.g. front wall vs back wall), run `grow_single_wrap.py` once per wall (matching the outward normal convention `tu × tv` so `+normal` points the same radial way on every wall).
+
+### Step 2 — Polish master wrap pieces (`polish_wrap.py`, optional)
+
+Clip out-of-volume edge streaks, patch any enclosed interior holes with native `decode_windings()`, or straighten a tilted lobe purely on-surface (zero normal drift):
+
+```bash
+# Example: patch interior holes + un-slant a bottom lobe below 5-vx row 835
+python tools/atlas_grow/polish_wrap.py \
+  --ct /path/to/ct_l0.zarr \
+  --in-npz work/master_back_5vx.npz \
+  --out-npz work/clean_back_5vx.npz \
+  --out-tifxyz /path/to/patches/clean_back \
+  --patch-holes \
+  --unslant --split-row 835 --unslant-side below
+```
+
+### Step 3 — Propagate concentric sibling wraps (`propagate_wraps.py`)
+
+Decode multiple concentric wraps (e.g. `-2, -1, 0, +1` along `+normal`) simultaneously per tile using `AtlasSurfaceModel.decode_windings()` (`_CrossSheetAttnBlock`) with pairwise non-crossing guards across all wraps:
+
+```bash
+python tools/atlas_grow/propagate_wraps.py \
+  --ct /path/to/ct_l0.zarr \
+  --master-npz work/clean_front_5vx.npz \
+  --offsets -2 -1 0 1 \
+  --stride 18 \
+  --save-dir work/mw_front
+
+python tools/atlas_grow/propagate_wraps.py \
+  --ct /path/to/ct_l0.zarr \
+  --master-npz work/clean_back_5vx.npz \
+  --offsets -2 -1 0 1 \
+  --stride 18 \
+  --save-dir work/mw_back
+```
+
+### Step 4 — Assemble into VC3D `tifxyz` sheets (`assemble_multiwrap.py`)
+
+Combine one or more propagated walls (plus an optional `--top-dir`) in left-to-right spiral order into both individual single-wrap sheets (`mw_master_wrap1..4`) and one unified multi-wrap sheet (`mw_master`), printing a pairwise inter-wrap separation audit:
+
+```bash
+python tools/atlas_grow/assemble_multiwrap.py \
+  --wall-dirs work/mw_back work/mw_front \
+  --offsets -2 -1 0 1 \
+  --out-dir /path/to/patches \
+  --name my_scroll_mw_master \
+  --voxel-um 9.362 \
+  --oval-png work/mw_master_ovals.png
+```
+
+---
+
+## 3. Files in This Folder
+
+| File | Role |
+|---|---|
+| `setup_atlas_deps.py` | Clones `ScrollPrize/villa` + `Qualzz/atlas-mini-h` into `vendor/` and validates PyTorch/CUDA/checkpoint |
+| `common.py` | Portable Zarr/raw-chunk CT volume reader, model loader, GPU thermal governor, CT fiber alignment, flat pinhole sealer, standalone VC3D `tifxyz` I/O |
+| `grow_single_wrap.py` | Step 1: Clean-slate 5-vx master wrap growth via native `grow_surface_from_seed()` |
+| `polish_wrap.py` | Step 2: Optional Z-clipping, native `decode_windings()` hole patching, and purely on-surface CT fiber un-slanting |
+| `propagate_wraps.py` | Step 3: Batched multi-sheet `decode_windings()` concentric wrap propagation with pairwise non-crossing checks |
+| `assemble_multiwrap.py` | Step 4: Combines walls/wraps into individual + unified VC3D `tifxyz` sheets with separation & oval audits |
