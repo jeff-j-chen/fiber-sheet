@@ -142,13 +142,57 @@ python tools/atlas_grow/assemble_multiwrap.py \
 
 ---
 
-## 3. Files in This Folder
+## 3. Additional Surgical Repair & Extension Tools
+
+### Exact PSD LSCM + Symmetric Dirichlet Flattening (`flatten_exact_slim.py`)
+
+Fixes local slanting, shear, or warped bays without losing edge voxels (`s1/s2 ~ 1.015`, `0` flipped triangles, two-pass boundary-preserving barycentric rasterization):
+
+```bash
+# Surgical sub-bay flattening (outside 100% frozen, automatic 0.0 deg CT fiber lock + seamless reattach):
+python tools/atlas_grow/flatten_exact_slim.py \
+  --in-tifxyz patches/my_sheet --out-tifxyz patches/my_sheet_clean \
+  --row-range 364 448 --col-range 0 112 --freeze-outside \
+  --ct https://.../volume.zarr/0 --ct-cache /tmp/ct_cache --resnap
+```
+
+### Guided Geodesic S-Curve, Hockey-Stick & Jaw Gap Sealer + Graft (`seal_gaps_geodesic.py`)
+
+Three surgical repair modes (untouched vertices remain 100% bit-for-bit frozen):
+- `--mode atlas-scurve`: Lazy NVMe-cached bank of local `192³` native `AtlasSurfaceModel` cubes (`2-vx` fp16) + 3D corridor Dijkstra with sign-invariant tangent-lock `dot(step_hat, n_atlas)²` and 2-pass cross-column coherence (follows `90°–180°` S-curves & hairpins without wrap-jumping).
+- `--mode geodesic-shelf`: Fast 2D `(s, z)` bright-shelf Dijkstra with CT + Atlas lock and cross-column coherence (ideal for hockey-stick canyons, slits, and jaw/buckle gaps).
+- `--mode graft`: Replaces a switched island with a verified parallel sibling wrap aligned via 3D `(r_off, c_off)` matching + purely on-surface CT fiber un-slanting.
+
+```bash
+python tools/atlas_grow/seal_gaps_geodesic.py \
+  --mode atlas-scurve --ct https://.../volume.zarr/0 --ct-cache /tmp/ct_cache \
+  --in-tifxyz patches/my_sheet --out-tifxyz patches/my_sheet_sealed \
+  --row-range 140 246 --col-range 108 206
+```
+
+### High-Confidence Native Atlas Edge Extender (`extend_edges.py`)
+
+Extends internal & external edges (and bridges continuous inter-wrap gaps) on any single-wrap or multi-wrap VC3D `tifxyz` sheet with strict same-wrap winding/embedding locks, global `_SelfOverlapIndex` across all wraps, vertical fiber-direction frame locking, and a surgical coarse-edge crease guard:
+
+```bash
+python tools/atlas_grow/extend_edges.py \
+  --ct https://.../volume.zarr/0 --ct-cache /tmp/ct_cache \
+  --in-tifxyz patches/mega_3wraps --out-tifxyz patches/mega_3wraps_ext \
+  --max-tiles 420 --stride 12 --rest 0.35 --max-temp 73
+```
+
+---
+
+## 4. Files in This Folder
 
 | File | Role |
 |---|---|
 | `setup_atlas_deps.py` | Clones `ScrollPrize/villa` + `Qualzz/atlas-mini-h` into `vendor/` and validates PyTorch/CUDA/checkpoint |
-| `common.py` | Portable Zarr/raw-chunk CT volume reader, model loader, GPU thermal governor, CT fiber alignment, flat pinhole sealer, standalone VC3D `tifxyz` I/O |
+| `common.py` | Portable Zarr / direct HTTP-S3 raw-chunk CT volume reader (NVMe-cached), model loader, direct `model.encode_cube` GPU thermal governor, CT fiber alignment & frame locking, 5-vx upsampler, flat pinhole sealer, smooth CT centerline re-snap, standalone VC3D `tifxyz` I/O |
 | `grow_single_wrap.py` | Step 1: Clean-slate 5-vx master wrap growth via native `grow_surface_from_seed()` |
 | `polish_wrap.py` | Step 2: Optional Z-clipping, native `decode_windings()` hole patching, and purely on-surface CT fiber un-slanting |
-| `propagate_wraps.py` | Step 3: Batched multi-sheet `decode_windings()` concentric wrap propagation with pairwise non-crossing checks |
-| `assemble_multiwrap.py` | Step 4: Combines walls/wraps into individual + unified VC3D `tifxyz` sheets with separation & oval audits |
+| `propagate_wraps.py` | Step 3: Batched multi-sheet `decode_windings()` concentric wrap propagation (`--master-npz` or `--from-tifxyz`, umbilicus radial normal lock, `--warm-start-fill` greedy set-cover seam fill, periodic checkpoint/resume) |
+| `assemble_multiwrap.py` | Step 4: Combines walls/wraps or `--tifxyz-panels` into individual + unified VC3D `tifxyz` sheets with `--physical-gap` true 1:1 3D spacing & separation audits |
+| `flatten_exact_slim.py` | Exact PSD LSCM + Symmetric Dirichlet (SLIM) flattener with 3-corner boundary triangles & edge-preserving rasterization (zero edge-voxel loss) |
+| `seal_gaps_geodesic.py` | Guided Geodesic S-Curve (`atlas-scurve`), Hockey-Stick/Jaw (`geodesic-shelf`), and Parallel-Wrap Graft (`graft`) surgical repair tool |
+| `extend_edges.py` | High-confidence native Atlas internal/external edge extender with global multi-wrap `_SelfOverlapIndex` and fiber-direction frame locking |

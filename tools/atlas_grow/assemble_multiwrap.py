@@ -15,7 +15,30 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage as nd
 
-from common import write_tifxyz
+from common import load_tifxyz, write_tifxyz
+
+
+def compute_physical_panel_offset(
+    Xa: np.ndarray, Va: np.ndarray, Xb: np.ndarray, Vb: np.ndarray, min_gap_cols: int = 2
+) -> int:
+    """Compute integer column offset placing panel B right of panel A at their true 1:1 3D physical distance (`d3/20`)."""
+    H = min(Va.shape[0], Vb.shape[0])
+    req_offs = []
+    min_non_coll = 0
+    for r in range(H):
+        ca = np.where(Va[r])[0]
+        cb = np.where(Vb[r])[0]
+        if len(ca) and len(cb):
+            c_ar, c_bl = int(ca[-1]), int(cb[0])
+            min_non_coll = max(min_non_coll, c_ar - c_bl + min_gap_cols + 1)
+            if len(ca) >= 20 and len(cb) >= 20:
+                d3 = float(np.linalg.norm(Xb[r, c_bl] - Xa[r, c_ar]))
+                if d3 < 280.0:
+                    req_offs.append(c_ar - c_bl + d3 / 20.0)
+    phys_off = int(round(float(np.median(req_offs)))) if req_offs else min_non_coll
+    off = max(phys_off, min_non_coll)
+    print(f"  [physical-gap] phys_med={phys_off}, min_nocoll={min_non_coll} -> offset={off} cols", flush=True)
+    return off
 
 
 def load_5vx_clean(path: Path, z_min: float | None = None, z_max: float | None = None, min_comp: int = 64) -> tuple[np.ndarray, np.ndarray]:
@@ -49,14 +72,16 @@ def align_row_offset(X_ref: np.ndarray, V_ref: np.ndarray, X_other: np.ndarray, 
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Assemble multi-wrap 5-vx outputs into VC3D tifxyz sheets.")
-    ap.add_argument("--wall-dirs", nargs="+", required=True, help="One or more directories from propagate_wraps.py in left-to-right spiral order (e.g. back_mw front_mw)")
+    ap = argparse.ArgumentParser(description="Assemble multi-wrap 5-vx outputs (or tifxyz panels) into VC3D tifxyz sheets.")
+    ap.add_argument("--wall-dirs", nargs="+", default=None, help="One or more directories from propagate_wraps.py in left-to-right spiral order (e.g. back_mw front_mw)")
+    ap.add_argument("--tifxyz-panels", nargs="+", default=None, help="Alternative: assemble existing 20-vx tifxyz wrap folders directly in left-to-right spiral order")
     ap.add_argument("--top-dir", default=None, help="Optional upper-cap directory from propagate_wraps.py")
     ap.add_argument("--offsets", type=int, nargs="+", default=[-2, -1, 0, 1], help="Wrap offsets to assemble in order (default: -2 -1 0 1)")
     ap.add_argument("--out-dir", required=True, help="Parent VC3D patches directory for outputs")
     ap.add_argument("--name", default="mw_master", help="Base name for unified multi-wrap sheet (and <name>_wrap1..N)")
     ap.add_argument("--wall-gap", type=int, default=2, help="Empty column gap between walls within a wrap (default: 2)")
-    ap.add_argument("--wrap-gap", type=int, default=3, help="Empty column gap between consecutive wraps (default: 3)")
+    ap.add_argument("--wrap-gap", type=int, default=3, help="Empty column gap between consecutive wraps (default: 3; ignored when --physical-gap is set)")
+    ap.add_argument("--physical-gap", action="store_true", help="Space consecutive wraps at their exact 1:1 3D physical gap distance (d3 / 20 cols, zero collisions)")
     ap.add_argument("--z-min", type=float, default=None, help="Optional lower Z filter (voxels)")
     ap.add_argument("--z-max", type=float, default=None, help="Optional upper Z filter (voxels)")
     ap.add_argument("--voxel-um", type=float, default=9.362, help="Voxel size in um for area_cm2 metadata")
@@ -64,10 +89,48 @@ def main() -> None:
     ap.add_argument("--no-individual", action="store_true", help="Skip writing individual <name>_wrap1..N sheets")
     args = ap.parse_args()
 
+    out_root = Path(args.out_dir).expanduser().resolve()
+
+    if args.tifxyz_panels:
+        panels = [load_tifxyz(p)[:2] for p in args.tifxyz_panels]
+        H_max = max(v.shape[0] for _, v in panels)
+        offs = [0]
+        for i in range(1, len(panels)):
+            Xa, Va = panels[i - 1]
+            Xb, Vb = panels[i]
+            if args.physical_gap:
+                offs.append(offs[-1] + compute_physical_panel_offset(Xa, Va, Xb, Vb, min_gap_cols=max(1, args.wrap_gap - 1)))
+            else:
+                offs.append(offs[-1] + Va.shape[1] + args.wrap_gap)
+        W_tot = max(o + v.shape[1] for o, (_, v) in zip(offs, panels))
+        X_all = np.full((H_max, W_tot, 3), np.nan, dtype=np.float64)
+        V_all = np.zeros((H_max, W_tot), dtype=bool)
+        G_all = np.zeros((H_max, W_tot), dtype=np.uint16)
+        for pi, (off, (Xp, Vp)) in enumerate(zip(offs, panels)):
+            hp, wp = Vp.shape
+            sub_x = X_all[:hp, off : off + wp]
+            sub_v = V_all[:hp, off : off + wp]
+            sub_g = G_all[:hp, off : off + wp]
+            sub_x[Vp] = Xp[Vp]
+            sub_v[Vp] = True
+            sub_g[Vp] = pi + 1
+        ar = np.where(V_all.any(axis=1))[0]
+        ac = np.where(V_all.any(axis=0))[0]
+        write_tifxyz(
+            X_all[ar[0] : ar[-1] + 1, ac[0] : ac[-1] + 1],
+            V_all[ar[0] : ar[-1] + 1, ac[0] : ac[-1] + 1],
+            out_root / args.name,
+            gen=G_all[ar[0] : ar[-1] + 1, ac[0] : ac[-1] + 1],
+            voxel_um=args.voxel_um,
+        )
+        return
+
+    if not args.wall_dirs:
+        raise SystemExit("ERROR: Provide either `--wall-dirs` or `--tifxyz-panels`.")
+
     ks = list(args.offsets)
     wall_dirs = [Path(p).expanduser().resolve() for p in args.wall_dirs]
     top_dir = Path(args.top_dir).expanduser().resolve() if args.top_dir else None
-    out_root = Path(args.out_dir).expanduser().resolve()
 
     # Load all walls (and optional top cap)
     walls = []

@@ -11,6 +11,7 @@ so adjacent sibling wraps (e.g. k=-2 and k=-1) cannot double-encode the same lam
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from pathlib import Path
 
@@ -21,10 +22,40 @@ from common import (
     CTVolumeAdapter,
     add_common_io_args,
     load_atlas_model,
+    load_tifxyz,
     seal_flat_5vx_pinholes,
+    upsample_coarse_to_5vx,
     wrap_model_thermal_governor,
     write_tifxyz,
 )
+
+
+def build_greedy_fill_tiles(
+    v0_coarse: np.ndarray,
+    covered_list: list[np.ndarray],
+    *,
+    r_eff: int = 4,
+    min_gain: int = 6,
+) -> list[tuple[int, int, int]]:
+    """Greedy set-cover over coarse pixels uncovered in ANY sibling wrap -> eliminates stride checkerboards!"""
+    H, W = v0_coarse.shape
+    unc = np.zeros_like(v0_coarse)
+    for vc in covered_list:
+        unc |= v0_coarse & (~vc)
+    tiles: list[tuple[int, int, int]] = []
+    k_sz = 2 * r_eff + 1
+    ker = np.ones((k_sz, k_sz), dtype=np.int32)
+    while True:
+        gain = nd.convolve(unc.astype(np.int32), ker, mode="constant", cval=0)
+        gain[~v0_coarse] = 0
+        best_g = int(gain.max())
+        if best_g < min_gain:
+            break
+        br, bc = np.unravel_index(int(np.argmax(gain)), gain.shape)
+        tiles.append((-best_g, int(br) * 4, int(bc) * 4))
+        unc[max(0, br - r_eff) : min(H, br + r_eff + 1), max(0, bc - r_eff) : min(W, bc + r_eff + 1)] = False
+    print(f"  Greedy set-cover selected {len(tiles)} fill tiles (remaining uncovered coarse px={int(unc.sum())})", flush=True)
+    return tiles
 
 
 def _sample_enc_trilinear(vol_t, pts_zyx: np.ndarray, c_shape: tuple[int, int, int]) -> np.ndarray:
@@ -116,10 +147,16 @@ def find_concentric_peaks(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Propagate concentric sibling wraps via native multi-sheet decode_windings().")
     add_common_io_args(ap)
-    ap.add_argument("--master-npz", required=True, help="Verified 5-vx master wrap .npz (wrap k=0)")
+    ap.add_argument("--master-npz", default=None, help="Verified 5-vx master wrap .npz (wrap k=0)")
+    ap.add_argument("--from-tifxyz", default=None, help="Alternative: verified 20-vx VC3D tifxyz sheet (upsampled 4x to exact-footprint 5-vx canvas)")
     ap.add_argument("--save-dir", required=True, help="Output directory for sibling 5-vx .npz files (wrap_k+0, wrap_k-1, ...)")
     ap.add_argument("--offsets", type=int, nargs="+", default=[-2, -1, 0, 1], help="Integer wrap offsets along +normal (must include 0)")
     ap.add_argument("--stride", type=int, default=18, help="Tile stride in 5-vx cells (default: 18 = 90 vx)")
+    ap.add_argument("--warm-start-fill", action="store_true", help="Warm-start from existing wrap_k*_5vx.npz in --save-dir and run greedy set-cover over missing pixels")
+    ap.add_argument("--ckpt-path", default=None, help="Optional periodic checkpoint .npz path (saved every --ckpt-every tiles)")
+    ap.add_argument("--ckpt-every", type=int, default=150, help="Checkpoint interval in tiles when --ckpt-path is set (default: 150)")
+    ap.add_argument("--resume-ckpt", action="store_true", help="Resume directly from --ckpt-path and run greedy set-cover on remaining uncovered pixels")
+    ap.add_argument("--umbilicus-xyz", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"), help="Optional scroll umbilicus point so +normal always points radially outward")
     ap.add_argument("--export-dir", default=None, help="Optional VC3D patches directory to also export each individual sibling tifxyz")
     ap.add_argument("--out-prefix", default="wrap_", help="Prefix for per-wrap tifxyz folders when --export-dir is given")
     ap.add_argument("--min-wrap-sep-vx", type=float, default=5.5, help="Minimum 3D separation between adjacent wraps (voxels)")
@@ -128,32 +165,72 @@ def main() -> None:
 
     import torch
 
-    d = np.load(args.master_npz)
-    P0 = d["pts_zyx"].astype(np.float64)
-    V0 = d["valid"].astype(bool)
-    H5, W5 = V0.shape
-    if "seed_rc" in d:
-        sr, sc = int(d["seed_rc"][0]), int(d["seed_rc"][1])
-    else:
+    if args.master_npz:
+        d = np.load(args.master_npz)
+        P0 = d["pts_zyx"].astype(np.float64)
+        V0 = d["valid"].astype(bool)
+        w0_grid = d["weights"].astype(np.float64) if "weights" in d else np.where(V0, 1.0, 0.0)
+        if "seed_rc" in d:
+            sr, sc = int(d["seed_rc"][0]), int(d["seed_rc"][1])
+        else:
+            rr0, cc0 = np.where(V0)
+            sr, sc = int(round(rr0.mean())), int(round(cc0.mean()))
+    elif args.from_tifxyz:
+        X_in, V_in, _ = load_tifxyz(args.from_tifxyz)
+        P0, V0, _, _ = upsample_coarse_to_5vx(X_in, V_in)
+        w0_grid = np.where(V0, 1.0, 0.0)
         rr0, cc0 = np.where(V0)
         sr, sc = int(round(rr0.mean())), int(round(cc0.mean()))
-    w0_grid = d["weights"].astype(np.float64) if "weights" in d else np.where(V0, 1.0, 0.0)
+    else:
+        raise SystemExit("ERROR: Provide either `--master-npz` or `--from-tifxyz`.")
 
+    H5, W5 = V0.shape
     offsets = sorted(set(args.offsets))
     if 0 not in offsets:
         raise SystemExit("ERROR: `0` (master wrap) must be included in `--offsets`.")
     siblings = [k for k in offsets if k != 0]
 
-    S = args.stride
-    tile_coords = []
-    for r in range(sr % S, H5, S):
-        for c in range(sc % S, W5, S):
-            if V0[r, c]:
-                ra, rb = max(0, r - 12), min(H5, r + 13)
-                ca, cb = max(0, c - 12), min(W5, c + 13)
-                if int(V0[ra:rb, ca:cb].sum()) >= 60:
-                    tile_coords.append(((r - sr) ** 2 + (c - sc) ** 2, r, c))
-    tile_coords.sort()
+    pts_sum = {k: np.zeros((H5, W5, 3), dtype=np.float64) for k in siblings}
+    w_sum = {k: np.zeros((H5, W5), dtype=np.float64) for k in siblings}
+    acc_cnt = {k: 0 for k in siblings}
+
+    save_dir = Path(args.save_dir).expanduser().resolve()
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.resume_ckpt and args.ckpt_path and os.path.isfile(args.ckpt_path):
+        ck = np.load(args.ckpt_path)
+        for k in siblings:
+            pts_sum[k] = ck[f"pts_{k:+d}"].astype(np.float64)
+            w_sum[k] = ck[f"w_{k:+d}"].astype(np.float64)
+            acc_cnt[k] = int(ck[f"acc_{k:+d}"])
+        cov = [(w_sum[k][::4, ::4] >= 0.05) & V0[::4, ::4] for k in siblings]
+        print(f"Resumed directly from {args.ckpt_path} (accepted={acc_cnt})", flush=True)
+        tile_coords = build_greedy_fill_tiles(V0[::4, ::4], cov)
+    elif args.warm_start_fill:
+        cov = []
+        for k in siblings:
+            fp = save_dir / f"wrap_k{k:+d}_5vx.npz"
+            if fp.is_file():
+                dk = np.load(fp)
+                pk5, vk5 = dk["pts_zyx"].astype(np.float64), dk["valid"].astype(bool) & V0
+                pts_sum[k] = np.where(vk5[..., None], pk5 * 1.5, 0.0)
+                w_sum[k] = np.where(vk5, 1.5, 0.0)
+                cov.append(vk5[::4, ::4])
+                print(f"  Warm-started k={k:+d} from {fp.name}: {int(vk5.sum()):,} 5-vx cells", flush=True)
+            else:
+                cov.append(np.zeros_like(V0[::4, ::4]))
+        tile_coords = build_greedy_fill_tiles(V0[::4, ::4], cov)
+    else:
+        S = args.stride
+        tile_coords = []
+        for r in range(sr % S, H5, S):
+            for c in range(sc % S, W5, S):
+                if V0[r, c]:
+                    ra, rb = max(0, r - 12), min(H5, r + 13)
+                    ca, cb = max(0, c - 12), min(W5, c + 13)
+                    if int(V0[ra:rb, ca:cb].sum()) >= 60:
+                        tile_coords.append(((r - sr) ** 2 + (c - sc) ** 2, r, c))
+        tile_coords.sort()
     print(f"Master wrap {V0.shape} (valid={int(V0.sum()):,}) -> {len(tile_coords)} multi-sheet tiles for offsets={offsets}", flush=True)
 
     vol_ct = CTVolumeAdapter(
@@ -188,12 +265,9 @@ def main() -> None:
     gf = int(model.fine_grid); half = gf // 2; side = int(model.cube_side)
     win = make_blend_window(gf, power=2.0, border_cells=1).astype(np.float64)
 
-    pts_sum = {k: np.zeros((H5, W5, 3), dtype=np.float64) for k in siblings}
-    w_sum = {k: np.zeros((H5, W5), dtype=np.float64) for k in siblings}
-    acc_cnt = {k: 0 for k in siblings}
-
     # Process siblings outward from master (k = -1, +1 before -2, +2) so pairwise collision checks catch overlaps cleanly
     sib_order = sorted(siblings, key=lambda k: (abs(k), k))
+    umb_xyz = np.asarray(args.umbilicus_xyz, dtype=np.float32) if args.umbilicus_xyz is not None else None
 
     t0 = time.time()
     for ti, (_, rc, cc) in enumerate(tile_coords):
@@ -230,7 +304,13 @@ def main() -> None:
 
         enc_n_vol = enc["normal_zyx"][0].float().cpu().numpy()
         enc_bp_vol = enc["band_p"][0, 0].float().cpu().numpy()
-        peaks = find_concentric_peaks(enc, anchor0_loc, frame[2], phi0, emb0, offsets, side=side)
+        n_ray = frame[2].copy()
+        if umb_xyz is not None:
+            rad_zyx = np.array([0.0, float(anchor_glob[1]) - float(umb_xyz[1]), float(anchor_glob[2]) - float(umb_xyz[0])], dtype=np.float32)
+            rn = float(np.linalg.norm(rad_zyx))
+            if rn > 1e-3 and float(np.dot(n_ray, rad_zyx / rn)) < 0.0:
+                n_ray = -n_ray
+        peaks = find_concentric_peaks(enc, anchor0_loc, n_ray, phi0, emb0, offsets, side=side)
 
         batch_ks = [0]
         batch_anchors = [anchor0_loc]
@@ -398,9 +478,16 @@ def main() -> None:
                 f"accepted={acc_cnt} | src={vol_ct.source_reads} disk={vol_ct.disk_hits} pauses={therm['pauses']}",
                 flush=True,
             )
+        if args.ckpt_path and args.ckpt_every > 0 and (ti + 1) % args.ckpt_every == 0:
+            payload = {"next_ti": np.array(ti + 1, dtype=np.int64)}
+            for k in siblings:
+                payload[f"pts_{k:+d}"] = pts_sum[k].astype(np.float32)
+                payload[f"w_{k:+d}"] = w_sum[k].astype(np.float32)
+                payload[f"acc_{k:+d}"] = np.array(acc_cnt[k], dtype=np.int64)
+            tmp_ck = str(args.ckpt_path) + ".tmp.npz"
+            np.savez(tmp_ck, **payload)
+            os.replace(tmp_ck, args.ckpt_path)
 
-    save_dir = Path(args.save_dir).expanduser().resolve()
-    save_dir.mkdir(parents=True, exist_ok=True)
     # Save master k=0 copy into save_dir too so assemble_multiwrap.py finds all offsets uniformly!
     np.savez(save_dir / "wrap_k+0_5vx.npz", pts_zyx=P0.astype(np.float32), valid=V0, weights=w0_grid.astype(np.float32), seed_rc=np.array([sr, sc]))
 

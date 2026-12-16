@@ -145,7 +145,8 @@ def wrap_model_thermal_governor(
                             break
         return orig_encode(ct_t)
 
-    model._compiled_encode_cube = gentle_encode
+    # Wrap `model.encode_cube` directly (hooking `_compiled_encode_cube` alone is bypassed by `_encode_cube_impl`).
+    model.encode_cube = gentle_encode
     return state
 
 
@@ -210,18 +211,36 @@ class CTVolumeAdapter:
         self.source_reads = 0
         self.disk_hits = 0
         self.ram_hits = 0
+        self.http_404s = 0
 
         self._zarr_arr = None
         self._raw_dir: Path | None = None
+        self._http_raw_base: str | None = None
+        self._http_sess = None
 
         src_path = Path(self.source).expanduser()
-        is_remote = "://" in self.source
+        is_remote = self.source.startswith("http://") or self.source.startswith("https://")
         has_zarr_meta = (
-            is_remote
+            ("://" in self.source)
             or (src_path / ".zarray").is_file()
             or (src_path / ".zgroup").is_file()
             or (src_path / "zarr.json").is_file()
         )
+
+        # Fast-path direct HTTP/S3 reader for uncompressed uint8 OME-Zarr volumes (zero zarr/fsspec overhead,
+        # atomic PID-safe NVMe caching, and .empty negative caching for exterior 404 air chunks).
+        if is_remote:
+            raw_meta = self._probe_http_raw_zarr(self.source, zarr_level)
+            if raw_meta is not None:
+                self._http_raw_base, self.shape, self.chunk_size = raw_meta
+                self.z_min = int(z_min) if z_min is not None else 0
+                self.z_max = int(z_max) if z_max is not None else self.shape[0]
+                try:
+                    import requests
+                    self._http_sess = requests.Session()
+                except Exception:
+                    self._http_sess = None
+                return
 
         if has_zarr_meta:
             import zarr
@@ -249,6 +268,25 @@ class CTVolumeAdapter:
             self.z_max = int(z_max) if z_max is not None else (kz_dirs[-1] + 1) * C
             self.shape = (max(self.z_max, (kz_dirs[-1] + 1) * C), 8192, 8192)
 
+    @staticmethod
+    def _probe_http_raw_zarr(url: str, zarr_level: str) -> tuple[str, tuple[int, int, int], tuple[int, int, int]] | None:
+        """Detect uncompressed uint8 Zarr v2 over HTTP/S3 (like Vesuvius open-data S3 volumes)."""
+        import urllib.request
+
+        base = url.rstrip("/")
+        candidates = [f"{base}/{zarr_level}", base]
+        for cand in candidates:
+            try:
+                raw = urllib.request.urlopen(f"{cand}/.zarray", timeout=10).read()
+                meta = json.loads(raw.decode("utf-8"))
+                if meta.get("compressor") is None and str(meta.get("dtype", "")) in ("|u1", "uint8") and len(meta.get("shape", [])) == 3:
+                    shape = tuple(int(s) for s in meta["shape"])
+                    chunks = tuple(int(c) for c in meta["chunks"])
+                    return cand, shape, chunks
+            except Exception:
+                continue
+        return None
+
     def _read_chunk(self, kz: int, ky: int, kx: int) -> np.ndarray | None:
         key = (kz, ky, kx)
         if key in self.cache:
@@ -257,11 +295,15 @@ class CTVolumeAdapter:
             return self.cache[key]
 
         cz, cy, cx = self.chunk_size
+        if kz < 0 or ky < 0 or kx < 0 or kz * cz >= self.shape[0] or ky * cy >= self.shape[1] or kx * cx >= self.shape[2]:
+            return None
         n_bytes = cz * cy * cx
         blk: np.ndarray | None = None
+        ef: Path | None = None
 
         if self.cache_dir is not None:
             lf = self.cache_dir / f"{kz}_{ky}_{kx}.bin"
+            ef = self.cache_dir / f"{kz}_{ky}_{kx}.empty"
             if lf.is_file() and lf.stat().st_size == n_bytes:
                 cand = np.fromfile(lf, dtype=np.uint8).reshape(cz, cy, cx)
                 if cand.max() > 0:
@@ -272,9 +314,52 @@ class CTVolumeAdapter:
                         lf.unlink()
                     except OSError:
                         pass
+            elif ef.is_file():
+                self.disk_hits += 1
+                self.cache[key] = None
+                if len(self.cache) > self.ram_cap:
+                    self.cache.popitem(last=False)
+                return None
 
         if blk is None:
-            if self._raw_dir is not None:
+            if self._http_raw_base is not None:
+                import urllib.error
+                import urllib.request
+
+                url = f"{self._http_raw_base}/{kz}/{ky}/{kx}"
+                for attempt in range(3):
+                    try:
+                        if self._http_sess is not None:
+                            r = self._http_sess.get(url, timeout=15)
+                            if r.status_code == 404:
+                                if ef is not None:
+                                    ef.touch()
+                                self.http_404s += 1
+                                self.cache[key] = None
+                                return None
+                            r.raise_for_status()
+                            raw = r.content
+                        else:
+                            raw = urllib.request.urlopen(url, timeout=15).read()
+                        if len(raw) == n_bytes:
+                            cand = np.frombuffer(raw, dtype=np.uint8).reshape(cz, cy, cx).copy()
+                            self.source_reads += 1
+                            if cand.max() > 0:
+                                blk = cand
+                            elif ef is not None:
+                                ef.touch()
+                            break
+                    except urllib.error.HTTPError as e:
+                        if e.code == 404:
+                            if ef is not None:
+                                ef.touch()
+                            self.http_404s += 1
+                            self.cache[key] = None
+                            return None
+                        time.sleep(0.5 * (attempt + 1))
+                    except Exception:
+                        time.sleep(0.5 * (attempt + 1))
+            elif self._raw_dir is not None:
                 uf = self._raw_dir / str(kz) / str(ky) / str(kx)
                 if uf.is_file() and uf.stat().st_size == n_bytes:
                     cand = np.fromfile(uf, dtype=np.uint8).reshape(cz, cy, cx)
@@ -300,7 +385,7 @@ class CTVolumeAdapter:
 
             if blk is not None and self.cache_dir is not None:
                 lf = self.cache_dir / f"{kz}_{ky}_{kx}.bin"
-                tmp = str(lf) + ".tmp"
+                tmp = self.cache_dir / f".{kz}_{ky}_{kx}.{os.getpid()}.tmp"
                 blk.tofile(tmp)
                 os.replace(tmp, lf)
             if self.io_sleep_s > 0 and self.source_reads > 0:
@@ -412,6 +497,238 @@ def rotate_frame_in_plane(frame_zyx: np.ndarray, dtheta_rad: float) -> np.ndarra
     tu /= max(float(np.linalg.norm(tu)), 1e-8)
     tv /= max(float(np.linalg.norm(tv)), 1e-8)
     return np.stack([tu, tv, frame_zyx[2]], axis=0).astype(np.float32)
+
+
+def lock_frame_to_vertical_fiber(
+    frame_zyx: np.ndarray,
+    v_ref_zyx: np.ndarray,
+    blend: float = 0.45,
+) -> np.ndarray:
+    """Steer `frame[0]` (`dP/dr`, vertical row axis) toward the projection of `v_ref_zyx` onto the tangent plane.
+
+    Prevents corner-warping and cumulative drift during aggressive frontier growth while preserving
+    orthonormality and leaving the surface normal `frame[2]` untouched.
+    """
+    n = frame_zyx[2].astype(np.float64)
+    n /= max(float(np.linalg.norm(n)), 1e-9)
+    u = frame_zyx[0].astype(np.float64)
+    u -= np.dot(u, n) * n
+    u /= max(float(np.linalg.norm(u)), 1e-9)
+    vr = v_ref_zyx.astype(np.float64)
+    vt = vr - np.dot(vr, n) * n
+    vn = float(np.linalg.norm(vt))
+    if vn < 0.25:
+        return frame_zyx
+    vt /= vn
+    if float(np.dot(vt, u)) < 0.0:
+        vt = -vt
+    u_new = (1.0 - blend) * u + blend * vt
+    u_new -= np.dot(u_new, n) * n
+    u_new /= max(float(np.linalg.norm(u_new)), 1e-9)
+    v_new = np.cross(n, u_new)
+    v_new /= max(float(np.linalg.norm(v_new)), 1e-9)
+    if float(np.dot(v_new, frame_zyx[1])) < 0.0:
+        v_new = -v_new
+    return np.stack([u_new, v_new, n], axis=0).astype(np.float32)
+
+
+def upsample_coarse_to_5vx(
+    X_xyz: np.ndarray,
+    V: np.ndarray,
+    *,
+    pad_top: int = 0,
+    pad_bot: int = 0,
+    pad_left: int = 0,
+    pad_right: int = 0,
+    max_quad_edge: float = 44.0,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Bilinearly upsample a 20-vx `(H, W, 3)` XYZ coarse grid onto a padded 5-vx ZYX canvas.
+
+    Returns `(P5_zyx, V5, pad_top_5, pad_left_5)` where coarse `(r, c)` maps to `(pad_top_5 + 4*r, pad_left_5 + 4*c)`.
+    """
+    H, W = V.shape
+    pr5, pc5 = int(pad_top) * 4, int(pad_left) * 4
+    H5 = (H + pad_top + pad_bot - 1) * 4 + 1
+    W5 = (W + pad_left + pad_right - 1) * 4 + 1
+    P5 = np.zeros((H5, W5, 3), dtype=np.float64)
+    V5 = np.zeros((H5, W5), dtype=bool)
+    X_zyx = np.where(V[..., None], X_xyz[..., ::-1], 0.0).astype(np.float64)
+
+    # 4-corner quads
+    q = V[:-1, :-1] & V[1:, :-1] & V[:-1, 1:] & V[1:, 1:]
+    e_ok = (
+        (np.linalg.norm(X_zyx[1:, :-1] - X_zyx[:-1, :-1], axis=-1) < max_quad_edge)
+        & (np.linalg.norm(X_zyx[:-1, 1:] - X_zyx[:-1, :-1], axis=-1) < max_quad_edge)
+        & (np.linalg.norm(X_zyx[1:, 1:] - X_zyx[1:, :-1], axis=-1) < max_quad_edge)
+        & (np.linalg.norm(X_zyx[1:, 1:] - X_zyx[:-1, 1:], axis=-1) < max_quad_edge)
+    )
+    qm = q & e_ok
+    p00, p10, p01, p11 = X_zyx[:-1, :-1], X_zyx[1:, :-1], X_zyx[:-1, 1:], X_zyx[1:, 1:]
+    for dr in range(5):
+        fr = dr * 0.25
+        for dc in range(5):
+            fc = dc * 0.25
+            sub_p = (1 - fr) * (1 - fc) * p00 + fr * (1 - fc) * p10 + (1 - fr) * fc * p01 + fr * fc * p11
+            r_sl = slice(pr5 + dr, pr5 + (H - 1) * 4 + dr, 4)
+            c_sl = slice(pc5 + dc, pc5 + (W - 1) * 4 + dc, 4)
+            P5[r_sl, c_sl] = np.where(qm[..., None], sub_p, P5[r_sl, c_sl])
+            V5[r_sl, c_sl] |= qm
+
+    # Preserve isolated boundary coarse edges and vertices too
+    ev = V[:-1, :] & V[1:, :] & (np.linalg.norm(X_zyx[1:, :] - X_zyx[:-1, :], axis=-1) < max_quad_edge)
+    for dr in (1, 2, 3):
+        fr = dr * 0.25
+        r_sl = slice(pr5 + dr, pr5 + (H - 1) * 4 + dr, 4)
+        c_sl = slice(pc5, pc5 + (W - 1) * 4 + 1, 4)
+        add = ev & (~V5[r_sl, c_sl])
+        P5[r_sl, c_sl] = np.where(add[..., None], (1 - fr) * X_zyx[:-1, :] + fr * X_zyx[1:, :], P5[r_sl, c_sl])
+        V5[r_sl, c_sl] |= add
+
+    eh = V[:, :-1] & V[:, 1:] & (np.linalg.norm(X_zyx[:, 1:] - X_zyx[:, :-1], axis=-1) < max_quad_edge)
+    for dc in (1, 2, 3):
+        fc = dc * 0.25
+        r_sl = slice(pr5, pr5 + (H - 1) * 4 + 1, 4)
+        c_sl = slice(pc5 + dc, pc5 + (W - 1) * 4 + dc, 4)
+        add = eh & (~V5[r_sl, c_sl])
+        P5[r_sl, c_sl] = np.where(add[..., None], (1 - fc) * X_zyx[:, :-1] + fc * X_zyx[:, 1:], P5[r_sl, c_sl])
+        V5[r_sl, c_sl] |= add
+
+    r_sl0 = slice(pr5, pr5 + (H - 1) * 4 + 1, 4)
+    c_sl0 = slice(pc5, pc5 + (W - 1) * 4 + 1, 4)
+    P5[r_sl0, c_sl0] = np.where(V[..., None], X_zyx, P5[r_sl0, c_sl0])
+    V5[r_sl0, c_sl0] |= V
+    return P5, V5, pr5, pc5
+
+
+def smooth_ct_resnap(
+    vol_ct: CTVolumeAdapter,
+    X_xyz: np.ndarray,
+    V: np.ndarray,
+    mask: np.ndarray | None = None,
+    *,
+    max_shift: float = 1.5,
+    smooth_sigma: float = 2.0,
+) -> tuple[np.ndarray, float]:
+    """Gently re-snap surface vertices along their local normal to the peak CT lamina centerline (`+-max_shift` vx)."""
+    H, W = V.shape
+    m = V if mask is None else (V & mask)
+    X_out = X_xyz.astype(np.float64).copy()
+    rr, cc = np.where(m)
+    if not len(rr):
+        return X_out, 0.0
+
+    # Local unit normals on coarse grid
+    N_grid = np.zeros((H, W, 3), dtype=np.float64)
+    for r, c in zip(rr, cc):
+        ru = r + 1 if r + 1 < H and V[r + 1, c] else r
+        rd = r - 1 if r - 1 >= 0 and V[r - 1, c] else r
+        cl = c - 1 if c - 1 >= 0 and V[r, c - 1] else c
+        cr_ = c + 1 if c + 1 < W and V[r, c + 1] else c
+        if ru > rd and cr_ > cl:
+            nn = np.cross(X_out[ru, c] - X_out[rd, c], X_out[r, cr_] - X_out[r, cl])
+            nl = float(np.linalg.norm(nn))
+            if nl > 1e-6:
+                N_grid[r, c] = nn / nl
+
+    has_n = m & (np.linalg.norm(N_grid, axis=-1) > 0.5)
+    rn, cn = np.where(has_n)
+    if not len(rn):
+        return X_out, 0.0
+
+    offs = np.linspace(-max_shift, max_shift, 7, dtype=np.float64)
+    pts = X_out[rn, cn]
+    nrm = N_grid[rn, cn]
+    vals = np.empty((len(rn), len(offs)), dtype=np.float32)
+    for oi, off in enumerate(offs):
+        p_zyx = (pts + off * nrm)[:, ::-1]
+        vals[:, oi] = vol_ct.sample_points_zyx(p_zyx).astype(np.float32)
+
+    best_i = np.argmax(vals, axis=1)
+    # Only snap where there is a genuine bright peak above surroundings
+    gain = vals[np.arange(len(rn)), best_i] - vals[:, len(offs) // 2]
+    raw_shift = np.where(gain > 2.0, offs[best_i], 0.0)
+    sh_grid = np.zeros((H, W), dtype=np.float64)
+    sh_grid[rn, cn] = raw_shift
+    wt_grid = has_n.astype(np.float64)
+    sm_num = nd.gaussian_filter(sh_grid * wt_grid, sigma=smooth_sigma)
+    sm_den = nd.gaussian_filter(wt_grid, sigma=smooth_sigma)
+    sm_shift = np.clip(np.where(sm_den > 1e-4, sm_num / np.maximum(sm_den, 1e-4), 0.0), -max_shift, max_shift)
+    X_out[rn, cn] = pts + sm_shift[rn, cn, None] * nrm
+    return X_out, float(np.median(np.abs(sm_shift[rn, cn])))
+
+
+def render_8depth_ct(
+    vol_ct: CTVolumeAdapter,
+    X_xyz: np.ndarray,
+    V: np.ndarray,
+    r0: int = 0,
+    r1: int | None = None,
+    c0: int = 0,
+    c1: int | None = None,
+    *,
+    up: int = 3,
+    depths: tuple[float, ...] = (-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Render an 8-depth-mean unwrapped CT slab over `[r0:r1, c0:c1]` at `up` subpixels per coarse cell."""
+    H, W = V.shape
+    r1 = H if r1 is None else min(H, r1)
+    c1 = W if c1 is None else min(W, c1)
+    Xs = X_xyz[r0:r1, c0:c1].astype(np.float64)
+    Vs = V[r0:r1, c0:c1]
+    Hs, Ws = Vs.shape
+    if Hs < 2 or Ws < 2:
+        return np.zeros((1, 1), dtype=np.float32), np.zeros((1, 1), dtype=bool)
+
+    q = Vs[:-1, :-1] & Vs[:-1, 1:] & Vs[1:, :-1] & Vs[1:, 1:]
+    e = np.maximum(
+        np.linalg.norm(Xs[:-1, 1:] - Xs[:-1, :-1], axis=-1),
+        np.linalg.norm(Xs[1:, :-1] - Xs[:-1, :-1], axis=-1),
+    )
+    qm = q & (e < 45.0)
+
+    def lift(rr, cc):
+        ri = np.clip(np.floor(rr).astype(int), 0, Hs - 2)
+        ci = np.clip(np.floor(cc).astype(int), 0, Ws - 2)
+        v = (rr - ri)[..., None]; u = (cc - ci)[..., None]
+        p = (1 - u) * (1 - v) * Xs[ri, ci] + u * (1 - v) * Xs[ri, ci + 1] + (1 - u) * v * Xs[ri + 1, ci] + u * v * Xs[ri + 1, ci + 1]
+        p[~qm[ri, ci]] = np.nan
+        return p
+
+    rr = np.arange(0, Hs - 1, 1.0 / up)
+    cc = np.arange(0, Ws - 1, 1.0 / up)
+    R, C = np.meshgrid(rr, cc, indexing="ij")
+    P = lift(R, C)
+    eps = 0.25
+    a = lift(R, C + eps) - lift(R, C - eps)
+    b = lift(R + eps, C) - lift(R - eps, C)
+    n = np.cross(a, b)
+    n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-9)
+    ok = np.isfinite(P[..., 0]) & np.isfinite(n[..., 0])
+    img = np.zeros(R.shape, dtype=np.float32)
+    idx = np.where(ok)
+    if len(idx[0]):
+        inv_d = 1.0 / len(depths)
+        for o in depths:
+            pts_zyx = (P[idx] + o * n[idx])[:, ::-1]
+            img[idx] += vol_ct.sample_points_zyx(pts_zyx).astype(np.float32) * inv_d
+    return img, ok
+
+
+def measure_angle_4fold(patch_ct: np.ndarray, patch_valid: np.ndarray, min_coh: float = 0.12) -> float:
+    """Measure 4-fold crosshatch fiber tilt (degrees) inside an unwrapped CT patch (returns NaN if weak)."""
+    if patch_valid.mean() < 0.70:
+        return float("nan")
+    sm = nd.gaussian_filter(patch_ct.astype(np.float32), sigma=1.2)
+    gy, gx = np.gradient(sm)
+    w = (gx * gx + gy * gy) * patch_valid
+    tot = float(w.sum())
+    if tot < 1e-3:
+        return float("nan")
+    ph = np.arctan2(gy, gx)
+    z = complex(float(np.sum(w * np.cos(4.0 * ph))), float(np.sum(w * np.sin(4.0 * ph))))
+    if abs(z) / tot < min_coh:
+        return float("nan")
+    return math.degrees(math.atan2(z.imag, z.real) / 4.0)
 
 
 def measure_region_fiber_angle(
@@ -670,50 +987,29 @@ def render_preview_png(
     title: str,
     up: int = 2,
 ) -> None:
-    """Render an unwrapped CT preview PNG of a coarse 20-vx surface grid."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    """Render an unwrapped CT preview PNG of a coarse 20-vx surface grid (uses matplotlib if available, else PIL)."""
+    img, _ = render_8depth_ct(vol_ct, X_xyz, V, up=up, depths=(-1.0, 0.0, 1.0))
+    H, W = V.shape
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
 
-    H, W, _ = X_xyz.shape
-    q = V[:-1, :-1] & V[:-1, 1:] & V[1:, :-1] & V[1:, 1:]
-    e = np.maximum(
-        np.linalg.norm(X_xyz[:-1, 1:] - X_xyz[:-1, :-1], axis=-1),
-        np.linalg.norm(X_xyz[1:, :-1] - X_xyz[:-1, :-1], axis=-1),
-    )
-    qm = q & (e < 45.0)
+        fig, ax = plt.subplots(figsize=(20, 16), dpi=95)
+        ax.imshow(img, cmap="gray", extent=[0, W, H, 0], vmin=55, vmax=200, aspect="equal")
+        ax.set_title(title, fontsize=11)
+        ax.set_xlabel("Column (20-vx)"); ax.set_ylabel("Row (20-vx)")
+        fig.savefig(out_png, dpi=95, bbox_inches="tight")
+        plt.close(fig)
+    except ImportError:
+        from PIL import Image, ImageDraw
 
-    def lift(rr, cc):
-        ri = np.clip(np.floor(rr).astype(int), 0, H - 2)
-        ci = np.clip(np.floor(cc).astype(int), 0, W - 2)
-        v = (rr - ri)[..., None]; u = (cc - ci)[..., None]
-        p = (1 - u) * (1 - v) * X_xyz[ri, ci] + u * (1 - v) * X_xyz[ri, ci + 1] + (1 - u) * v * X_xyz[ri + 1, ci] + u * v * X_xyz[ri + 1, ci + 1]
-        p[~qm[ri, ci]] = np.nan
-        return p
-
-    rr = np.arange(0, H - 1, 1.0 / up)
-    cc = np.arange(0, W - 1, 1.0 / up)
-    R, C = np.meshgrid(rr, cc, indexing="ij")
-    P = lift(R, C)
-    eps = 0.25
-    a = lift(R, C + eps) - lift(R, C - eps)
-    b = lift(R + eps, C) - lift(R - eps, C)
-    n = np.cross(a, b)
-    n /= np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-9)
-    ok = np.isfinite(P[..., 0]) & np.isfinite(n[..., 0])
-    img = np.zeros(R.shape, dtype=np.float32)
-    idx = np.where(ok)
-    if len(idx[0]):
-        for o in (-1.0, 0.0, 1.0):
-            pts_zyx = (P[idx] + o * n[idx])[:, ::-1]
-            img[idx] += vol_ct.sample_points_zyx(pts_zyx).astype(np.float32) / 3.0
-
-    fig, ax = plt.subplots(figsize=(20, 16), dpi=95)
-    ax.imshow(img, cmap="gray", extent=[0, W, H, 0], vmin=55, vmax=200, aspect="equal")
-    ax.set_title(title, fontsize=11)
-    ax.set_xlabel("Column (20-vx)"); ax.set_ylabel("Row (20-vx)")
-    fig.savefig(out_png, dpi=95, bbox_inches="tight")
-    plt.close(fig)
+        u8 = np.clip((img - 55.0) * (255.0 / 145.0), 0, 255).astype(np.uint8)
+        im = Image.fromarray(u8, mode="L").convert("RGB")
+        draw = ImageDraw.Draw(im)
+        draw.rectangle([0, 0, im.width, 24], fill=(0, 0, 0))
+        draw.text((8, 5), title[:180], fill=(255, 255, 0))
+        im.save(out_png)
     print(f"Saved preview {out_png}", flush=True)
 
 
