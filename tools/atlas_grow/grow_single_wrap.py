@@ -111,6 +111,7 @@ def main() -> None:
         device=args.device,
         vesuvius_src=args.vesuvius_src,
         dinovol_src=args.dinovol_src,
+        compile_encoder=args.compile,
     )
     therm_state = wrap_model_thermal_governor(model, rest_s=args.rest, max_temp_c=args.max_temp, cool_to_c=args.cool_to)
 
@@ -159,8 +160,8 @@ def main() -> None:
         check_two_wrap_stacking=True,
         two_wrap_min_grid_dist=4.5,
         hole_fill_rounds=args.hole_fill_rounds,
-        prefetch_workers=0,
-        prefetch_ahead=0,
+        prefetch_workers=4,
+        prefetch_ahead=4,
         snap_seed_to_band=True,
         progress_every=args.progress_every,
     )

@@ -20,9 +20,12 @@ from scipy import ndimage as nd
 
 from common import (
     CTVolumeAdapter,
+    EncodedCubeCache,
     add_common_io_args,
     load_atlas_model,
     load_tifxyz,
+    sample_enc_nearest_gpu,
+    sample_enc_trilinear,
     seal_flat_5vx_pinholes,
     upsample_coarse_to_5vx,
     wrap_model_thermal_governor,
@@ -58,20 +61,6 @@ def build_greedy_fill_tiles(
     return tiles
 
 
-def _sample_enc_trilinear(vol_t, pts_zyx: np.ndarray, c_shape: tuple[int, int, int]) -> np.ndarray:
-    import torch
-    import torch.nn.functional as F
-
-    D, H, W = c_shape
-    p = torch.as_tensor(pts_zyx, dtype=torch.float32, device=vol_t.device)
-    gx = (p[:, 2] / (W - 1)) * 2.0 - 1.0
-    gy = (p[:, 1] / (H - 1)) * 2.0 - 1.0
-    gz = (p[:, 0] / (D - 1)) * 2.0 - 1.0
-    grid = torch.stack([gx, gy, gz], dim=-1).view(1, 1, 1, -1, 3)
-    out = F.grid_sample(vol_t.float(), grid, mode="bilinear", padding_mode="border", align_corners=True)
-    return out[0, :, 0, 0, :].T.detach().cpu().numpy()
-
-
 def find_concentric_peaks(
     enc: dict,
     anchor0_loc: np.ndarray,
@@ -81,17 +70,18 @@ def find_concentric_peaks(
     offsets: list[int],
     side: int = 192,
 ) -> dict[int, tuple[np.ndarray, float, np.ndarray]]:
-    """Trace normal ray through `enc['band_p', 'phase', 'embedding']` to locate concentric sibling wraps."""
+    """Trace normal ray (`+-84 vx`) through `enc['band_p', 'phase', 'embedding']` to locate concentric sibling wraps."""
     c_shape = (side, side, side)
-    ts = np.arange(-56.0, 56.5, 0.5, dtype=np.float32)
+    ray_lim = min(84.0, 0.5 * side - 10.0)
+    ts = np.arange(-ray_lim, ray_lim + 0.5, 0.5, dtype=np.float32)
     ray = anchor0_loc[None, :] + ts[:, None] * n_zyx[None, :]
     in_b = ((ray >= 8.0) & (ray <= side - 9.0)).all(axis=-1)
     if int(in_b.sum()) < 20:
         return {}
     ts = ts[in_b]; ray = ray[in_b]
-    bp = _sample_enc_trilinear(enc["band_p"], ray, c_shape)[:, 0]
-    ph = _sample_enc_trilinear(enc["phase"], ray, c_shape)[:, 0]
-    em = _sample_enc_trilinear(enc["embedding"], ray, c_shape)
+    bp = sample_enc_trilinear(enc["band_p"], ray, c_shape)[:, 0]
+    ph = sample_enc_trilinear(enc["phase"], ray, c_shape)[:, 0]
+    em = sample_enc_trilinear(enc["embedding"], ray, c_shape)
     em /= np.maximum(np.linalg.norm(em, axis=-1, keepdims=True), 1e-6)
 
     bps = nd.gaussian_filter1d(bp, 1.5)
@@ -151,7 +141,7 @@ def main() -> None:
     ap.add_argument("--from-tifxyz", default=None, help="Alternative: verified 20-vx VC3D tifxyz sheet (upsampled 4x to exact-footprint 5-vx canvas)")
     ap.add_argument("--save-dir", required=True, help="Output directory for sibling 5-vx .npz files (wrap_k+0, wrap_k-1, ...)")
     ap.add_argument("--offsets", type=int, nargs="+", default=[-2, -1, 0, 1], help="Integer wrap offsets along +normal (must include 0)")
-    ap.add_argument("--stride", type=int, default=18, help="Tile stride in 5-vx cells (default: 18 = 90 vx)")
+    ap.add_argument("--stride", type=int, default=20, help="Tile stride in 5-vx cells (default: 20 = 100 vx)")
     ap.add_argument("--warm-start-fill", action="store_true", help="Warm-start from existing wrap_k*_5vx.npz in --save-dir and run greedy set-cover over missing pixels")
     ap.add_argument("--ckpt-path", default=None, help="Optional periodic checkpoint .npz path (saved every --ckpt-every tiles)")
     ap.add_argument("--ckpt-every", type=int, default=150, help="Checkpoint interval in tiles when --ckpt-path is set (default: 150)")
@@ -246,9 +236,20 @@ def main() -> None:
         device=args.device,
         vesuvius_src=args.vesuvius_src,
         dinovol_src=args.dinovol_src,
+        compile_encoder=args.compile,
     )
     therm = wrap_model_thermal_governor(model, rest_s=args.rest, max_temp_c=args.max_temp, cool_to_c=args.cool_to)
     dev = torch.device(args.device)
+    enc_cache = EncodedCubeCache(
+        model,
+        vol_ct,
+        dev,
+        cube_stride=args.cube_stride,
+        vram_cubes=args.vram_cubes,
+        ram_cubes=args.ram_cubes,
+        disk_dir=args.enc_cache,
+        min_ct_std=8.0,
+    )
 
     from vesuvius.neural_tracing.winding_models.atlas_surface.patch_grow import (
         _estimate_winding_from_overlap,
@@ -269,8 +270,31 @@ def main() -> None:
     sib_order = sorted(siblings, key=lambda k: (abs(k), k))
     umb_xyz = np.asarray(args.umbilicus_xyz, dtype=np.float32) if args.umbilicus_xyz is not None else None
 
+    # Cube-grouped spatial ordering: group tiles sharing the same 3D lattice cube so each 192^3 cube
+    # is encoded ONCE and all overlapping tiles & concentric wraps inside it decode from hot VRAM!
+    if args.cube_stride > 0 and tile_coords:
+        grouped_tiles = []
+        for prio, rc, cc in tile_coords:
+            c0_k = enc_cache.cube_origin(P0[rc, cc])
+            grouped_tiles.append((c0_k, prio, rc, cc))
+        grouped_tiles.sort(key=lambda x: (x[0][0], x[0][1], x[0][2], x[1]))
+        n_uniq_cubes = len({x[0] for x in grouped_tiles})
+        print(
+            f"Cube-grouped scheduler: {len(grouped_tiles)} tiles -> {n_uniq_cubes} unique 192^3 cubes "
+            f"(cube_stride={args.cube_stride} vx, {len(grouped_tiles)/max(n_uniq_cubes,1):.2f} tiles/cube)",
+            flush=True,
+        )
+        tile_coords = [(prio, rc, cc) for _, prio, rc, cc in grouped_tiles]
+        tile_c0s = [c0_k for c0_k, _, _, _ in grouped_tiles]
+    else:
+        tile_c0s = [None] * len(tile_coords)
+
     t0 = time.time()
     for ti, (_, rc, cc) in enumerate(tile_coords):
+        # Background prefetch of next distinct cube's CT chunks while GPU encodes/decodes current tile
+        if ti + 1 < len(tile_c0s) and tile_c0s[ti + 1] is not None and tile_c0s[ti + 1] != tile_c0s[ti]:
+            if not enc_cache.is_warm(tile_c0s[ti + 1]):
+                vol_ct.prefetch_cube(tile_c0s[ti + 1], side=side)
         ra0, rb0 = max(0, rc - half), min(H5, rc + half + 1)
         ca0, cb0 = max(0, cc - half), min(W5, cc + half + 1)
         fit = fit_local_frame_from_grid(
@@ -280,14 +304,11 @@ def main() -> None:
         if fit is None:
             continue
         anchor_glob, frame = fit
-        c0 = np.rint(anchor_glob).astype(int) - side // 2
-        ct_np = vol_ct[c0[0] : c0[0] + side, c0[1] : c0[1] + side, c0[2] : c0[2] + side]
-        if ct_np.shape != (side, side, side) or float(ct_np.std()) < 8.0:
+        c0_tup = enc_cache.cube_origin(anchor_glob)
+        c0 = np.array(c0_tup, dtype=int)
+        enc = enc_cache.get(c0_tup)
+        if enc is None:
             continue
-
-        ct_t = torch.from_numpy(ct_np).to(device=dev, dtype=torch.float32)[None]
-        with torch.inference_mode(), torch.autocast(dev.type, dtype=torch.bfloat16):
-            enc = model.encode_cube(ct_t)
 
         ov0_rr, ov0_cc = np.where(V0[ra0:rb0, ca0:cb0])
         if len(ov0_rr) < 20:
@@ -302,8 +323,6 @@ def main() -> None:
         emb0 = emb0_t.detach().float().cpu().numpy().reshape(-1)
         anchor0_loc = (anchor_glob - c0).astype(np.float32)
 
-        enc_n_vol = enc["normal_zyx"][0].float().cpu().numpy()
-        enc_bp_vol = enc["band_p"][0, 0].float().cpu().numpy()
         n_ray = frame[2].copy()
         if umb_xyz is not None:
             rad_zyx = np.array([0.0, float(anchor_glob[1]) - float(umb_xyz[1]), float(anchor_glob[2]) - float(umb_xyz[0])], dtype=np.float32)
@@ -348,16 +367,16 @@ def main() -> None:
                             a_k = ovk_pts[in_k].mean(axis=0).astype(np.float32) if in_k.any() else None
                         if a_k is not None:
                             a_k = _snap_anchor_to_same_winding(enc, a_k, frame[2], ph_k_t, em_k_t, dev)
-                            ai = np.clip(np.rint(a_k).astype(int), 0, side - 1)
-                            fr_k = align_frame_to_normal(frame, enc_n_vol[:, ai[0], ai[1], ai[2]], blend=0.65, max_deg=55.0)
+                            n_ak = sample_enc_nearest_gpu(enc["normal_zyx"], a_k, side)
+                            fr_k = align_frame_to_normal(frame, n_ak, blend=0.65, max_deg=55.0)
                             batch_ks.append(k); batch_anchors.append(a_k); batch_frames.append(fr_k)
                             batch_phis.append(ph_k); batch_embs.append(em_k)
                             added = True
             if not added and k in peaks:
                 a_k, ph_k, em_k = peaks[k]
                 if _is_distinct_from_batch(ph_k, em_k):
-                    ai = np.clip(np.rint(a_k).astype(int), 0, side - 1)
-                    fr_k = align_frame_to_normal(frame, enc_n_vol[:, ai[0], ai[1], ai[2]], blend=0.65, max_deg=55.0)
+                    n_ak = sample_enc_nearest_gpu(enc["normal_zyx"], a_k, side)
+                    fr_k = align_frame_to_normal(frame, n_ak, blend=0.65, max_deg=55.0)
                     batch_ks.append(k); batch_anchors.append(a_k); batch_frames.append(fr_k)
                     batch_phis.append(ph_k); batch_embs.append(em_k)
 
@@ -366,10 +385,10 @@ def main() -> None:
 
         M = len(batch_ks)
         cube_idx = torch.zeros(M, dtype=torch.long, device=dev)
-        anc_t = torch.tensor(np.stack(batch_anchors), dtype=torch.float32, device=dev)
-        fr_t = torch.tensor(np.stack(batch_frames), dtype=torch.float32, device=dev)
+        anc_t = torch.from_numpy(np.stack(batch_anchors).astype(np.float32)).to(dev)
+        fr_t = torch.from_numpy(np.stack(batch_frames).astype(np.float32)).to(dev)
         phi_t = torch.tensor(batch_phis, dtype=torch.float32, device=dev)
-        emb_t = torch.tensor(np.stack(batch_embs), dtype=torch.float32, device=dev)
+        emb_t = torch.from_numpy(np.stack(batch_embs).astype(np.float32)).to(dev)
 
         with torch.inference_mode(), torch.autocast(dev.type, dtype=torch.bfloat16):
             dec = model.decode_windings(enc, cube_idx, anc_t, fr_t, phi_m=phi_t, emb_m=emb_t)
@@ -390,9 +409,9 @@ def main() -> None:
                 continue
 
             v_pts = p_loc[v_loc]
-            ph_v = _sample_enc_trilinear(enc["phase"], v_pts, (side, side, side))[:, 0]
-            bp_v = _sample_enc_trilinear(enc["band_p"], v_pts, (side, side, side))[:, 0]
-            em_v = _sample_enc_trilinear(enc["embedding"], v_pts, (side, side, side))
+            ph_v = sample_enc_trilinear(enc["phase"], v_pts, (side, side, side))[:, 0]
+            bp_v = sample_enc_trilinear(enc["band_p"], v_pts, (side, side, side))[:, 0]
+            em_v = sample_enc_trilinear(enc["embedding"], v_pts, (side, side, side))
             em_v /= np.maximum(np.linalg.norm(em_v, axis=-1, keepdims=True), 1e-6)
             ok_w = (np.abs(ph_v - batch_phis[bi]) <= 0.38) & ((em_v @ batch_embs[bi]) >= 0.50) & (bp_v >= 0.05)
             v_new = np.zeros_like(v_loc)
@@ -402,11 +421,9 @@ def main() -> None:
                 continue
 
             p_loc = untangle_tangential_pinwheels(p_loc, v_loc, n_iters=10)
-            pi = np.clip(np.rint(p_loc).astype(int), 0, side - 1)
-            enc_n_grid = np.moveaxis(enc_n_vol[:, pi[..., 0], pi[..., 1], pi[..., 2]], 0, -1)
+            enc_n_grid = sample_enc_nearest_gpu(enc["normal_zyx"], p_loc, side)
             q_ctr = 0.25 * (p_loc[:-1, :-1] + p_loc[1:, :-1] + p_loc[:-1, 1:] + p_loc[1:, 1:])
-            qi = np.clip(np.rint(q_ctr).astype(int), 0, side - 1)
-            q_bp = enc_bp_vol[qi[..., 0], qi[..., 1], qi[..., 2]]
+            q_bp = sample_enc_nearest_gpu(enc["band_p"], q_ctr, side)
             v_loc = filter_patch_local_geometry(
                 p_loc, v_loc, batch_frames[bi][2],
                 max_edge=9.375, min_edge=1.5,
@@ -474,8 +491,8 @@ def main() -> None:
         if (ti + 1) % args.progress_every == 0 or ti + 1 == len(tile_coords):
             el = time.time() - t0
             print(
-                f"  [propagate] tile {ti + 1}/{len(tile_coords)} ({(ti + 1) / el:.2f}/s, {el:.0f}s) | "
-                f"accepted={acc_cnt} | src={vol_ct.source_reads} disk={vol_ct.disk_hits} pauses={therm['pauses']}",
+                f"  [propagate] tile {ti + 1}/{len(tile_coords)} ({(ti + 1) / max(el, 1e-3):.2f}/s, {el:.1f}s) | "
+                f"accepted={acc_cnt} | {enc_cache.stats_str()} | src={vol_ct.source_reads} disk={vol_ct.disk_hits}",
                 flush=True,
             )
         if args.ckpt_path and args.ckpt_every > 0 and (ti + 1) % args.ckpt_every == 0:
@@ -487,6 +504,8 @@ def main() -> None:
             tmp_ck = str(args.ckpt_path) + ".tmp.npz"
             np.savez(tmp_ck, **payload)
             os.replace(tmp_ck, args.ckpt_path)
+
+    enc_cache.flush()
 
     # Save master k=0 copy into save_dir too so assemble_multiwrap.py finds all offsets uniformly!
     np.savez(save_dir / "wrap_k+0_5vx.npz", pts_zyx=P0.astype(np.float32), valid=V0, weights=w0_grid.astype(np.float32), seed_rc=np.array([sr, sc]))

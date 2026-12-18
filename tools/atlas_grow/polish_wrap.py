@@ -18,11 +18,13 @@ from scipy import ndimage as nd
 
 from common import (
     CTVolumeAdapter,
+    EncodedCubeCache,
     add_common_io_args,
     load_atlas_model,
     measure_region_fiber_angle,
     render_preview_png,
     rotate_surface_in_plane,
+    sample_enc_nearest_gpu,
     seal_flat_5vx_pinholes,
     wrap_model_thermal_governor,
     write_tifxyz,
@@ -40,6 +42,7 @@ def patch_interior_holes_native(
     min_cells: int = 80,
     max_cells: int = 6000,
     rounds: int = 3,
+    enc_cache: EncodedCubeCache | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Patch enclosed interior holes in `[min_cells, max_cells]` using native `decode_windings()`."""
     import torch
@@ -74,6 +77,8 @@ def patch_interior_holes_native(
     print(f"Patching {n_holes} interior hole(s) ({int(target_mask.sum()):,} 5-vx cells)...", flush=True)
 
     dev = torch.device(device)
+    if enc_cache is None:
+        enc_cache = EncodedCubeCache(model, vol, dev, cube_stride=112, vram_cubes=5, ram_cubes=14, min_ct_std=8.0)
     gf = int(model.fine_grid); half = gf // 2; side = int(model.cube_side)
     win = make_blend_window(gf, power=2.0, border_cells=1).astype(np.float64)
     pts_sum = np.where(V5[..., None], P5 * np.maximum(w5[..., None], 0.5), 0.0)
@@ -108,12 +113,11 @@ def patch_interior_holes_native(
             if fit is None:
                 continue
             anchor_glob, frame = fit
-            c0 = np.rint(anchor_glob).astype(int) - side // 2
-            ct_np = vol[c0[0] : c0[0] + side, c0[1] : c0[1] + side, c0[2] : c0[2] + side]
-            if ct_np.shape != (side, side, side) or float(ct_np.std()) < 8.0:
+            c0_tup = enc_cache.cube_origin(anchor_glob)
+            c0 = np.array(c0_tup, dtype=int)
+            enc = enc_cache.get(c0_tup)
+            if enc is None:
                 continue
-            with torch.inference_mode(), torch.autocast(dev.type, dtype=torch.bfloat16):
-                enc = model.encode_cube(torch.from_numpy(ct_np).to(dev, dtype=torch.float32)[None])
             ov_rr, ov_cc = np.where(cur_v[ra0:rb0, ca0:cb0])
             if len(ov_rr) < 20:
                 continue
@@ -124,15 +128,14 @@ def patch_interior_holes_native(
                 continue
             phi_t, emb_t = w_est
             anc_loc = _snap_anchor_to_same_winding(enc, (anchor_glob - c0).astype(np.float32), frame[2], phi_t, emb_t, dev)
-            ai = np.clip(np.rint(anc_loc).astype(int), 0, side - 1)
-            n_enc_a = enc["normal_zyx"][0, :, ai[0], ai[1], ai[2]].float().cpu().numpy()
+            n_enc_a = sample_enc_nearest_gpu(enc["normal_zyx"], anc_loc, side)
             fr_al = align_frame_to_normal(frame, n_enc_a, blend=0.65, max_deg=55.0)
             with torch.inference_mode(), torch.autocast(dev.type, dtype=torch.bfloat16):
                 dec = model.decode_windings(
                     enc,
                     torch.zeros(1, dtype=torch.long, device=dev),
-                    torch.tensor(anc_loc[None], dtype=torch.float32, device=dev),
-                    torch.tensor(fr_al[None], dtype=torch.float32, device=dev),
+                    torch.from_numpy(anc_loc[None]).to(dev, dtype=torch.float32),
+                    torch.from_numpy(fr_al[None]).to(dev, dtype=torch.float32),
                     phi_m=phi_t.view(1),
                     emb_m=emb_t.view(1, -1),
                 )
@@ -142,13 +145,9 @@ def patch_interior_holes_native(
             if int(v_loc.sum()) < 40:
                 continue
             p_loc = untangle_tangential_pinwheels(p_loc, v_loc, n_iters=10)
-            enc_n_vol = enc["normal_zyx"][0].float().cpu().numpy()
-            enc_bp_vol = enc["band_p"][0, 0].float().cpu().numpy()
-            pi = np.clip(np.rint(p_loc).astype(int), 0, side - 1)
-            enc_n_grid = np.moveaxis(enc_n_vol[:, pi[..., 0], pi[..., 1], pi[..., 2]], 0, -1)
+            enc_n_grid = sample_enc_nearest_gpu(enc["normal_zyx"], p_loc, side)
             q_ctr = 0.25 * (p_loc[:-1, :-1] + p_loc[1:, :-1] + p_loc[:-1, 1:] + p_loc[1:, 1:])
-            qi = np.clip(np.rint(q_ctr).astype(int), 0, side - 1)
-            q_bp = enc_bp_vol[qi[..., 0], qi[..., 1], qi[..., 2]]
+            q_bp = sample_enc_nearest_gpu(enc["band_p"], q_ctr, side)
             v_loc = filter_patch_local_geometry(
                 p_loc, v_loc, fr_al[2], max_edge=9.375, min_edge=1.5,
                 enc_normals_zyx=enc_n_grid, min_enc_normal_cos=0.55, max_edge_normal_slope=0.56,
@@ -265,15 +264,26 @@ def main() -> None:
 
     # 2. Optional native hole patching
     if args.patch_holes:
+        import torch
+
         model = load_atlas_model(
             checkpoint=args.checkpoint, device=args.device,
             vesuvius_src=args.vesuvius_src, dinovol_src=args.dinovol_src,
+            compile_encoder=args.compile,
         )
         wrap_model_thermal_governor(model, rest_s=args.rest, max_temp_c=args.max_temp, cool_to_c=args.cool_to)
+        enc_cache = EncodedCubeCache(
+            model, vol, torch.device(args.device),
+            cube_stride=args.cube_stride, vram_cubes=args.vram_cubes,
+            ram_cubes=args.ram_cubes, disk_dir=args.enc_cache, min_ct_std=8.0,
+        )
         P5, V5, w5 = patch_interior_holes_native(
             vol, model, P5, V5, w5, device=args.device,
             min_cells=args.hole_min_cells, max_cells=args.hole_max_cells,
+            enc_cache=enc_cache,
         )
+        enc_cache.flush()
+        print(f"  [patch_holes] {enc_cache.stats_str()}", flush=True)
 
     # 3. Optional purely on-surface CT fiber un-slanting
     if args.unslant:

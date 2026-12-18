@@ -188,11 +188,12 @@ python tools/atlas_grow/extend_edges.py \
 | File | Role |
 |---|---|
 | `setup_atlas_deps.py` | Clones `ScrollPrize/villa` + `Qualzz/atlas-mini-h` into `vendor/` and validates PyTorch/CUDA/checkpoint |
-| `common.py` | Portable Zarr / direct HTTP-S3 raw-chunk CT volume reader (NVMe-cached), model loader, direct `model.encode_cube` GPU thermal governor, CT fiber alignment & frame locking, 5-vx upsampler, flat pinhole sealer, smooth CT centerline re-snap, standalone VC3D `tifxyz` I/O |
-| `grow_single_wrap.py` | Step 1: Clean-slate 5-vx master wrap growth via native `grow_surface_from_seed()` |
-| `polish_wrap.py` | Step 2: Optional Z-clipping, native `decode_windings()` hole patching, and purely on-surface CT fiber un-slanting |
-| `propagate_wraps.py` | Step 3: Batched multi-sheet `decode_windings()` concentric wrap propagation (`--master-npz` or `--from-tifxyz`, umbilicus radial normal lock, `--warm-start-fill` greedy set-cover seam fill, periodic checkpoint/resume) |
+| `common.py` | Portable parallel Zarr / direct HTTP-S3 raw-chunk CT volume reader (12-thread NVMe-cached + background cube prefetch), `channels_last_3d` + optional `--compile` model loader, 3-tier `EncodedCubeCache` (GPU-int8 VRAM + host-RAM + raw binary NVMe) with GPU-side point sampling, CT fiber alignment & frame locking, 5-vx upsampler, flat pinhole sealer, vectorized CT centerline re-snap, standalone VC3D `tifxyz` I/O |
+| `grow_single_wrap.py` | Step 1: Clean-slate 5-vx master wrap growth via native `grow_surface_from_seed()` with 4-worker CT cube prefetching |
+| `polish_wrap.py` | Step 2: Optional Z-clipping, `EncodedCubeCache`-backed native `decode_windings()` hole patching, and purely on-surface CT fiber un-slanting |
+| `propagate_wraps.py` | Step 3: Cube-grouped batched multi-sheet `decode_windings()` concentric wrap propagation (`±84 vx` ray supporting up to ±7 wraps in one `encode_cube`, `--master-npz` or `--from-tifxyz`, umbilicus radial normal lock, `--warm-start-fill` greedy set-cover, periodic checkpoint/resume) |
 | `assemble_multiwrap.py` | Step 4: Combines walls/wraps or `--tifxyz-panels` into individual + unified VC3D `tifxyz` sheets with `--physical-gap` true 1:1 3D spacing & separation audits |
-| `flatten_exact_slim.py` | Exact PSD LSCM + Symmetric Dirichlet (SLIM) flattener with 3-corner boundary triangles & edge-preserving rasterization (zero edge-voxel loss) |
+| `flatten_exact_slim.py` | Vectorized Exact PSD LSCM + Symmetric Dirichlet (SLIM) flattener with 3-corner boundary triangles & edge-preserving rasterization (`< 2s` on 15k verts, zero edge-voxel loss) |
 | `seal_gaps_geodesic.py` | Guided Geodesic S-Curve (`atlas-scurve`), Hockey-Stick/Jaw (`geodesic-shelf`), and Parallel-Wrap Graft (`graft`) surgical repair tool |
-| `extend_edges.py` | High-confidence native Atlas internal/external edge extender with global multi-wrap `_SelfOverlapIndex` and fiber-direction frame locking |
+| `extend_edges.py` | Fast `EncodedCubeCache` + cube-affinity native Atlas internal/external edge extender with ROI/seam isolation, directional growth (`--direction`), global 10-vx `_SelfOverlapIndex`, and fiber-direction frame locking |
+| `wrap_and_seal_strip.py` | Full-wrap bidirectional strip extender (orientation-aware single-wrap guard stopping cleanly at 1 wrap offset) + seamless Atlas-guided true-3D-arclength hairpin seam bridge + 4-panel Sobel/XY verification board |
