@@ -417,7 +417,7 @@ class CTVolumeAdapter:
             tmp = self.cache_dir / f".{kz}_{ky}_{kx}.{os.getpid()}.{threading.get_ident()}.tmp"
             blk.tofile(tmp)
             os.replace(tmp, lf)
-        if self.io_sleep_s > 0:
+        if self.io_sleep_s > 0 and blk is not None:
             time.sleep(self.io_sleep_s)
         return key, blk
 
