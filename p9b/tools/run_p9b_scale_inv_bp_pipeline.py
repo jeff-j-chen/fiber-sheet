@@ -518,10 +518,11 @@ def apply_exact_psd_slim(
         if ok_s.any():
             step = np.clip(-res[ok_s] / df[ok_s], -1.0, 1.0)
             s_adj[g[ok_s]] = step
+    X_pre_snap = X_flat.copy()
     X_flat[rsf, csf] = ptsf + s_adj[:, None] * nrmf
 
-    # Re-verify 0 flipped quads after sub-voxel normal step
-    for _ in range(6):
+    # Strictly preserve 0 flipped quads: revert any flipped quad's 4 corners to exact SLIM X_pre_snap
+    for _ in range(4):
         vq_ = V_flat[:-1, :-1] & V_flat[1:, :-1] & V_flat[:-1, 1:] & V_flat[1:, 1:]
         if not vq_.any():
             break
@@ -531,9 +532,7 @@ def apply_exact_psd_slim(
             break
         br_, bc_ = np.where(bq_)
         for r_, c_ in set((int(r0) + dr, int(c0) + dc) for r0, c0 in zip(br_, bc_) for dr in (0, 1) for dc in (0, 1)):
-            nbs = [(r_ + dr, c_ + dc) for dr, dc in NBRS4 if 0 <= r_ + dr < V_flat.shape[0] and 0 <= c_ + dc < V_flat.shape[1] and V_flat[r_ + dr, c_ + dc]]
-            if len(nbs) >= 2:
-                X_flat[r_, c_] = np.mean([X_flat[rr, cc] for rr, cc in nbs], axis=0)
+            X_flat[r_, c_] = X_pre_snap[r_, c_]
 
     area_flat = _triangle_area_cm2(X_flat, V_flat)
     n_holes = int((nd.binary_fill_holes(V_flat) & (~V_flat)).sum())
@@ -745,16 +744,22 @@ def _run_single_mincut_pass(
 
     pin0 = np.zeros((H, W), dtype=bool)
     if pin_mode == "right_interior":
-        # Pins ONLY verified clean right-of-center anchor -> frees middle vertical strip AND all edges!
-        pin0[int(0.32 * H) : int(0.76 * H), int(0.54 * W) : int(0.74 * W)] = True
+        # Pins ONLY verified clean right-of-center band (0.68W..0.85W) -> frees central & right-central strips!
+        pin0[int(0.30 * H) : int(0.76 * H), int(0.68 * W) : int(0.85 * W)] = True
+    elif pin_mode == "left_interior":
+        # Pins ONLY verified clean left-of-center band (0.16W..0.34W) -> frees right-central strips (like +02 red strip)!
+        pin0[int(0.30 * H) : int(0.76 * H), int(0.16 * W) : int(0.34 * W)] = True
     else:
         # Pins verified clean central interior core -> frees ALL 4 outer edges (left, right, top, bottom)!
         pin0[int(0.32 * H) : int(0.78 * H), int(0.30 * W) : int(0.70 * W)] = True
     pin0 &= clean_v
-    if int(pin0.sum()) < 200:
-        # Safe fallback: largest clean component in central box
+    if int(pin0.sum()) < max(40, int(0.015 * int(V.sum()))):
+        # Safe fallback for smaller outer sheets: central 25% of valid bbox
+        vr_, vc_ = np.where(V)
+        rm0, rm1 = int(np.percentile(vr_, 38)), int(np.percentile(vr_, 62))
+        cm0, cm1 = int(np.percentile(vc_, 38)), int(np.percentile(vc_, 62))
         pin0 = np.zeros((H, W), dtype=bool)
-        pin0[int(0.38 * H) : int(0.68 * H), int(0.45 * W) : int(0.65 * W)] = True
+        pin0[rm0 : max(rm0 + 2, rm1), cm0 : max(cm0 + 2, cm1)] = True
         pin0 &= V
 
     vid = np.full((H, W), -1, dtype=np.int32)
@@ -848,19 +853,39 @@ def unswitch_recessed_strips_exact_mincut(
     X_guard: np.ndarray | None = None,
     guard_dir: int = 0,
 ) -> tuple[np.ndarray, int]:
-    """Permanent 2-Stage Bidirectional Multi-Hop Exact Global Min-Cut with strict 3-hop non-regression gate
-    and optional non-crossing guard against `X_guard`!"""
+    """Permanent 3-Pin Bidirectional Multi-Hop Exact Global Min-Cut with strict 3-hop non-regression gate
+    and optional non-crossing guard against `X_guard`! Zero columns are pinned across all 3 stages!"""
+    H, W = V.shape
+    nv = int(V.sum())
+    if nv < 400 or min(H, W) < 16:
+        return X_in.copy(), 0
+
+    # Adaptive hop set for smaller outer edge sheets!
+    max_span = min(H, W)
+    hops_use = tuple(
+        (hs, wh) for hs, wh in ((1, 0.5), (2, 0.7), (3, 1.0), (5, 1.25), (7, 0.8)) if hs * 3 < max_span
+    )
+    if not hops_use:
+        return X_in.copy(), 0
+    min_cc_big = max(40, min(180, nv // 200))
+    min_cc_edge = max(30, min(60, nv // 500))
+
     X_cur = X_in.copy()
     aud_cur = audit_1hop_and_3hop(X_cur, V, bank)
     tot_shifted = 0
 
-    for pin_mode, d_try, u1, min_cc in [
-        ("right_interior", lift_dir, 0.0015, 200),
-        ("interior_core", +1, 0.002, 60),
-        ("interior_core", -1, 0.002, 60),
-    ]:
+    # 3-pin full coverage: right_interior (0.68-0.85W), left_interior (0.16-0.34W), interior_core (0.30-0.70W)
+    passes = [
+        ("right_interior", lift_dir, 0.0015, min_cc_big),
+        ("left_interior", +1, 0.0015, min_cc_big),
+        ("left_interior", -1, 0.0015, min_cc_big),
+        ("interior_core", +1, 0.0020, min_cc_edge),
+        ("interior_core", -1, 0.0020, min_cc_edge),
+    ]
+    for pin_mode, d_try, u1, min_cc in passes:
         X_try, n_sh = _run_single_mincut_pass(
-            X_cur, V, bank, lift_dir=d_try, pin_mode=pin_mode, unary_1=u1, min_cc_verts=min_cc,
+            X_cur, V, bank, lift_dir=d_try, pin_mode=pin_mode, unary_1=u1,
+            hop_specs=hops_use, min_cc_verts=min_cc,
             X_guard=X_guard, guard_dir=guard_dir,
         )
         if n_sh == 0:
